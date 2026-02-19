@@ -1,0 +1,372 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+
+namespace Musicnotes.MNCatalogService.Application.Utilities;
+
+/// <summary>
+/// Generic comparer for comparing request DTOs against entity objects.
+/// Handles both scalar properties and collections with intelligent property matching.
+/// </summary>
+public static class EntityComparer
+{
+    private static readonly HashSet<Type> SimpleTypes = new()
+    {
+        typeof(string),
+        typeof(decimal),
+        typeof(DateTime),
+        typeof(DateTimeOffset),
+        typeof(TimeSpan),
+        typeof(Guid)
+    };
+
+    /// <summary>
+    /// Compares a request object against an entity object, detecting differences in properties.
+    /// Only compares properties that are non-null in the request (null = no change).
+    /// </summary>
+    /// <typeparam name="TRequest">The request DTO type</typeparam>
+    /// <typeparam name="TEntity">The entity type</typeparam>
+    /// <param name="request">The request object with potential updates</param>
+    /// <param name="entity">The existing entity from the database</param>
+    /// <returns>A comparison result indicating which properties differ</returns>
+    public static ComparisonResult Compare<TRequest, TEntity>(TRequest request, TEntity entity)
+        where TRequest : class
+        where TEntity : class
+    {
+        if (request == null) throw new ArgumentNullException(nameof(request));
+        if (entity == null) throw new ArgumentNullException(nameof(entity));
+
+        var result = new ComparisonResult();
+        var requestType = typeof(TRequest);
+        var entityType = typeof(TEntity);
+
+        var requestProperties = requestType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.CanRead)
+            .ToList();
+
+        var entityPropertyMap = entityType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.CanRead)
+            .ToDictionary(p => p.Name, p => p);
+
+        foreach (var requestProp in requestProperties)
+        {
+            // Skip if entity doesn't have this property
+            if (!entityPropertyMap.TryGetValue(requestProp.Name, out var entityProp))
+                continue;
+
+            var requestValue = requestProp.GetValue(request);
+
+            // Skip null values in request (null = no change intended)
+            if (requestValue == null)
+                continue;
+
+            var entityValue = entityProp.GetValue(entity);
+
+            // Handle collections separately
+            if (IsCollectionProperty(requestProp))
+            {
+                if (!AreCollectionsEqual(requestValue, entityValue, requestProp.PropertyType, entityProp.PropertyType))
+                {
+                    result.AddDifference(requestProp.Name);
+                }
+            }
+            // Handle nullable types
+            else if (IsNullableType(requestProp.PropertyType))
+            {
+                if (!AreNullableValuesEqual(requestValue, entityValue, requestProp.PropertyType))
+                {
+                    result.AddDifference(requestProp.Name);
+                }
+            }
+            // Handle scalar properties
+            else
+            {
+                if (!Equals(requestValue, entityValue))
+                {
+                    result.AddDifference(requestProp.Name);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static bool IsCollectionProperty(PropertyInfo property)
+    {
+        var type = property.PropertyType;
+        
+        // Don't treat string as a collection
+        if (type == typeof(string))
+            return false;
+
+        // Check if it implements IEnumerable
+        return typeof(IEnumerable).IsAssignableFrom(type);
+    }
+
+    private static bool IsNullableType(Type type)
+    {
+        return Nullable.GetUnderlyingType(type) != null;
+    }
+
+    private static bool AreNullableValuesEqual(object? requestValue, object? entityValue, Type requestType)
+    {
+        // Both null
+        if (requestValue == null && entityValue == null)
+            return true;
+
+        // One null, one not
+        if (requestValue == null || entityValue == null)
+            return false;
+
+        // Get the underlying type for nullable
+        var underlyingType = Nullable.GetUnderlyingType(requestType);
+        
+        // If entity property is not nullable, unwrap the request value for comparison
+        if (underlyingType != null)
+        {
+            // Both have values, compare them
+            return Equals(requestValue, entityValue);
+        }
+
+        return Equals(requestValue, entityValue);
+    }
+
+    private static bool AreCollectionsEqual(object? requestCollection, object? entityCollection, Type requestCollectionType, Type entityCollectionType)
+    {
+        if (requestCollection == null && entityCollection == null)
+            return true;
+
+        if (requestCollection == null || entityCollection == null)
+            return false;
+
+        // Convert to lists for easier comparison
+        var requestList = ((IEnumerable)requestCollection).Cast<object>().ToList();
+        var entityList = ((IEnumerable)entityCollection).Cast<object>().ToList();
+
+        // Different counts means different
+        if (requestList.Count != entityList.Count)
+            return false;
+
+        // If empty collections, they're equal
+        if (requestList.Count == 0)
+            return true;
+
+        // Get the element types
+        var requestElementType = GetCollectionElementType(requestCollectionType);
+        var entityElementType = GetCollectionElementType(entityCollectionType);
+
+        if (requestElementType == null || entityElementType == null)
+            return false;
+
+        // Get common properties between the two element types
+        var commonProperties = GetCommonProperties(requestElementType, entityElementType);
+
+        if (!commonProperties.Any())
+            return false;
+
+        // Compare each item in the collections
+        for (int i = 0; i < requestList.Count; i++)
+        {
+            if (!AreObjectsEqualByCommonProperties(requestList[i], entityList[i], commonProperties))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static Type? GetCollectionElementType(Type collectionType)
+    {
+        // Handle arrays
+        if (collectionType.IsArray)
+            return collectionType.GetElementType();
+
+        // Handle generic collections
+        if (collectionType.IsGenericType)
+        {
+            var genericArgs = collectionType.GetGenericArguments();
+            if (genericArgs.Length == 1)
+                return genericArgs[0];
+        }
+
+        // Handle IEnumerable<T>
+        var enumerableInterface = collectionType.GetInterfaces()
+            .FirstOrDefault(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IEnumerable<>));
+
+        if (enumerableInterface != null)
+        {
+            return enumerableInterface.GetGenericArguments()[0];
+        }
+
+        return null;
+    }
+
+    private static List<CommonPropertyInfo> GetCommonProperties(Type requestType, Type entityType)
+    {
+        var requestProperties = requestType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.CanRead && !IsNavigationProperty(p))
+            .ToList();
+
+        var entityPropertyMap = entityType.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.CanRead && !IsNavigationProperty(p))
+            .ToDictionary(p => p.Name, p => p);
+
+        var commonProperties = new List<CommonPropertyInfo>();
+
+        foreach (var requestProp in requestProperties)
+        {
+            if (entityPropertyMap.TryGetValue(requestProp.Name, out var entityProp))
+            {
+                // Only include if types are compatible
+                if (AreTypesCompatible(requestProp.PropertyType, entityProp.PropertyType))
+                {
+                    commonProperties.Add(new CommonPropertyInfo
+                    {
+                        Name = requestProp.Name,
+                        RequestProperty = requestProp,
+                        EntityProperty = entityProp
+                    });
+                }
+            }
+        }
+
+        return commonProperties;
+    }
+
+    private static bool AreTypesCompatible(Type requestType, Type entityType)
+    {
+        // Exact match
+        if (requestType == entityType)
+            return true;
+
+        // Handle nullable vs non-nullable
+        var requestUnderlyingType = Nullable.GetUnderlyingType(requestType);
+        var entityUnderlyingType = Nullable.GetUnderlyingType(entityType);
+
+        if (requestUnderlyingType != null && requestUnderlyingType == entityType)
+            return true;
+
+        if (entityUnderlyingType != null && entityUnderlyingType == requestType)
+            return true;
+
+        if (requestUnderlyingType != null && entityUnderlyingType != null && requestUnderlyingType == entityUnderlyingType)
+            return true;
+
+        // Handle numeric conversions (e.g., int vs long)
+        if (IsNumericType(requestType) && IsNumericType(entityType))
+            return true;
+
+        return false;
+    }
+
+    private static bool IsNumericType(Type type)
+    {
+        var underlyingType = Nullable.GetUnderlyingType(type) ?? type;
+        
+        return underlyingType == typeof(byte) ||
+               underlyingType == typeof(sbyte) ||
+               underlyingType == typeof(short) ||
+               underlyingType == typeof(ushort) ||
+               underlyingType == typeof(int) ||
+               underlyingType == typeof(uint) ||
+               underlyingType == typeof(long) ||
+               underlyingType == typeof(ulong) ||
+               underlyingType == typeof(float) ||
+               underlyingType == typeof(double) ||
+               underlyingType == typeof(decimal);
+    }
+
+    private static bool IsNavigationProperty(PropertyInfo property)
+    {
+        var type = property.PropertyType;
+
+        // Check if it's a collection (but not string)
+        if (type != typeof(string) && typeof(IEnumerable).IsAssignableFrom(type))
+            return true;
+
+        // Check if it's a reference type that's not a simple type
+        if (type.IsClass && type != typeof(string) && !IsSimpleType(type))
+            return true;
+
+        return false;
+    }
+
+    private static bool IsSimpleType(Type type)
+    {
+        return type.IsPrimitive ||
+               type.IsEnum ||
+               SimpleTypes.Contains(type) ||
+               (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Nullable<>) &&
+                IsSimpleType(Nullable.GetUnderlyingType(type)!));
+    }
+
+    private static bool AreObjectsEqualByCommonProperties(object obj1, object obj2, List<CommonPropertyInfo> commonProperties)
+    {
+        foreach (var propInfo in commonProperties)
+        {
+            var value1 = propInfo.RequestProperty.GetValue(obj1);
+            var value2 = propInfo.EntityProperty.GetValue(obj2);
+
+            if (!Equals(value1, value2))
+                return false;
+        }
+
+        return true;
+    }
+
+    private class CommonPropertyInfo
+    {
+        public string Name { get; set; } = string.Empty;
+        public PropertyInfo RequestProperty { get; set; } = null!;
+        public PropertyInfo EntityProperty { get; set; } = null!;
+    }
+}
+
+public class ComparisonResult
+{
+    private readonly HashSet<string> _differences = new();
+
+    /// <summary>
+    /// Gets the collection of property names that differ between request and entity.
+    /// </summary>
+    public IReadOnlyCollection<string> Differences => _differences;
+
+    /// <summary>
+    /// Returns true if any differences were found.
+    /// </summary>
+    public bool HasDifferences => _differences.Count > 0;
+
+    /// <summary>
+    /// Checks if a specific property has differences.
+    /// </summary>
+    /// <param name="propertyName">The name of the property to check</param>
+    /// <returns>True if the property differs</returns>
+    public bool HasDifference(string propertyName) => _differences.Contains(propertyName);
+
+    internal void AddDifference(string propertyName)
+    {
+        _differences.Add(propertyName);
+    }
+
+    public override string ToString()
+    {
+        if (!HasDifferences)
+            return "No differences found.";
+
+        return $"Differences found in: {string.Join(", ", _differences)}";
+    }
+
+    /// <summary>
+    /// Gets a formatted message listing all differences.
+    /// </summary>
+    public string GetDifferencesSummary(string entityName = "entity")
+    {
+        if (!HasDifferences)
+            return $"No changes detected in {entityName}.";
+
+        var propList = string.Join(", ", _differences.OrderBy(d => d));
+        return $"Changes detected in {entityName}: {propList}";
+    }
+}
+
